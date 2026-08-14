@@ -1,0 +1,1036 @@
+openapi: 3.0.3
+info:
+  title: BROODIS Affiliate Analytics API
+  version: 1.0.0
+  description: |
+    OpenAPI specification for the BROODIS Affiliate Analytics backend.
+
+    Authenticated endpoints use JWT Bearer token from `POST /api/v1/auth/login`.
+    Dashboard endpoints support date filters, dashboard period filters, tier period
+    filters, and affiliate username filters.
+servers:
+  - url: http://localhost:8083
+    description: Local backend
+tags:
+  - name: Health
+  - name: Auth
+  - name: Imports
+  - name: Dashboard
+  - name: Analytics
+  - name: Settings
+
+security:
+  - bearerAuth: []
+
+paths:
+  /healthz:
+    get:
+      tags:
+        - Health
+      summary: Health check
+      security: []
+      responses:
+        "200":
+          description: API and database are ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "503":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/auth/login:
+    post:
+      tags:
+        - Auth
+      summary: Login and get JWT token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+            example:
+              email: adminbroodis@gmail.com
+              password: Yar2515!
+      responses:
+        "200":
+          description: Login success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/auth/logout:
+    post:
+      tags:
+        - Auth
+      summary: Logout
+      responses:
+        "200":
+          description: Logout success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/me:
+    get:
+      tags:
+        - Auth
+      summary: Get authenticated user profile
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/imports:
+    post:
+      tags:
+        - Imports
+      summary: Upload TikTok Affiliate Excel workbook
+      description: Requires `admin` or `analyst` role.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                type:
+                  type: string
+                  enum:
+                    - auto
+                    - orders
+                    - live
+                    - video
+                    - video_a
+                    - video_b
+                  default: auto
+                file:
+                  type: string
+                  format: binary
+                  description: Excel file, usually .xlsx or .xlsm.
+      responses:
+        "201":
+          description: Import created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+    get:
+      tags:
+        - Imports
+      summary: List import history
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Import history
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportListResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/imports/{id}:
+    get:
+      tags:
+        - Imports
+      summary: Get import detail and row logs
+      parameters:
+        - $ref: "#/components/parameters/ImportID"
+      responses:
+        "200":
+          description: Import detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportDetailResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/dashboard/summary:
+    get:
+      tags:
+        - Dashboard
+      summary: Dashboard KPI summary
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+      responses:
+        "200":
+          description: Dashboard summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DashboardSummaryResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/dashboard/affiliates:
+    get:
+      tags:
+        - Dashboard
+      summary: Affiliate performance ranking
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/TierPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Affiliate metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AffiliateMetricListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/dashboard/videos:
+    get:
+      tags:
+        - Dashboard
+      summary: Video performance ranking
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Video metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VideoMetricListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/dashboard/lives:
+    get:
+      tags:
+        - Dashboard
+      summary: Live performance ranking
+      description: Affiliate filter matches the `creator_name` field for live rows.
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Live metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LiveMetricListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/dashboard/tiers:
+    get:
+      tags:
+        - Dashboard
+      summary: Tier summary and distribution
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/TierPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Tier summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TierSummaryResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/analytics/top-affiliates:
+    get:
+      tags:
+        - Analytics
+      summary: Top affiliates
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/TierPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Affiliate metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AffiliateMetricListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/analytics/top-videos:
+    get:
+      tags:
+        - Analytics
+      summary: Top videos
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Video metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VideoMetricListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/analytics/top-lives:
+    get:
+      tags:
+        - Analytics
+      summary: Top lives
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Live metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LiveMetricListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/analytics/top-products:
+    get:
+      tags:
+        - Analytics
+      summary: Top products
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/DashboardPeriod"
+        - $ref: "#/components/parameters/AffiliateUsername"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Product metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductMetricListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/settings/tiers:
+    get:
+      tags:
+        - Settings
+      summary: List tier configuration
+      responses:
+        "200":
+          description: Tier config list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TierConfigListResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+    put:
+      tags:
+        - Settings
+      summary: Replace tier configuration
+      description: Requires `admin` role.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplaceTiersRequest"
+      responses:
+        "200":
+          description: Updated tier config list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TierConfigListResponse"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+
+  /api/v1/settings/import-config:
+    get:
+      tags:
+        - Settings
+      summary: Get accepted import sheet/header configuration
+      responses:
+        "200":
+          description: Import configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportConfigListResponse"
+        "401":
+          $ref: "#/components/responses/Error"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    ImportID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+        minimum: 1
+    DateFrom:
+      name: date_from
+      in: query
+      description: Start date or anchor date when `dashboard_period` is provided.
+      schema:
+        type: string
+        format: date
+        example: 2026-06-01
+    DateTo:
+      name: date_to
+      in: query
+      description: End date. Ignored/normalized when `dashboard_period` is provided.
+      schema:
+        type: string
+        format: date
+        example: 2026-06-30
+    DashboardPeriod:
+      name: dashboard_period
+      in: query
+      description: |
+        Optional dashboard range mode. `daily` uses `date_from` as a single day,
+        `weekly` uses `date_from` through 6 days after, and `monthly` uses the
+        full month of `date_from`.
+      schema:
+        type: string
+        enum:
+          - daily
+          - weekly
+          - monthly
+        example: monthly
+    TierPeriod:
+      name: period
+      in: query
+      description: Tier calculation period. This does not control dashboard date range.
+      schema:
+        type: string
+        enum:
+          - weekly
+          - monthly
+        default: weekly
+    AffiliateUsername:
+      name: affiliate_username
+      in: query
+      description: Filter by affiliate username. The leading @ may be included or omitted.
+      schema:
+        type: string
+        example: seirrama.daily
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        example: 50
+
+  responses:
+    Error:
+      description: Error response
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          example: request gagal
+
+    MessageResponse:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            message:
+              type: string
+              example: logout berhasil
+
+    HealthResponse:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            status:
+              type: string
+              example: ok
+
+    LoginRequest:
+      type: object
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          example: admin@broodis.local
+        password:
+          type: string
+          format: password
+          example: ChangeMe123!
+
+    LoginResponse:
+      type: object
+      properties:
+        data:
+          $ref: "#/components/schemas/LoginResult"
+
+    LoginResult:
+      type: object
+      properties:
+        token:
+          type: string
+        token_type:
+          type: string
+          example: Bearer
+        expires_at:
+          type: string
+          format: date-time
+        user:
+          $ref: "#/components/schemas/User"
+
+    UserResponse:
+      type: object
+      properties:
+        data:
+          $ref: "#/components/schemas/User"
+
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+          example: Admin BROODIS
+        email:
+          type: string
+          format: email
+        role:
+          type: string
+          enum:
+            - admin
+            - analyst
+            - manager
+        active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ImportResponse:
+      type: object
+      properties:
+        data:
+          $ref: "#/components/schemas/Import"
+
+    ImportListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Import"
+
+    ImportDetailResponse:
+      type: object
+      properties:
+        data:
+          $ref: "#/components/schemas/ImportDetail"
+
+    ImportDetail:
+      type: object
+      properties:
+        import:
+          $ref: "#/components/schemas/Import"
+        logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImportLog"
+
+    Import:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        type:
+          type: string
+          enum:
+            - auto
+            - orders
+            - live
+            - video
+            - video_a
+            - video_b
+        file_name:
+          type: string
+        file_hash:
+          type: string
+        status:
+          type: string
+          enum:
+            - processing
+            - success
+            - partial_failed
+            - failed
+        total_rows:
+          type: integer
+        success_rows:
+          type: integer
+        failed_rows:
+          type: integer
+        error_message:
+          type: string
+        user_id:
+          type: integer
+          format: int64
+        user:
+          $ref: "#/components/schemas/User"
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ImportLog:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        import_id:
+          type: integer
+          format: int64
+        sheet_name:
+          type: string
+        row_number:
+          type: integer
+        level:
+          type: string
+          enum:
+            - info
+            - warn
+            - error
+        message:
+          type: string
+        raw_key:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    ImportConfigListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImportConfig"
+
+    ImportConfig:
+      type: object
+      properties:
+        type:
+          type: string
+        accepted_sheets:
+          type: array
+          items:
+            type: string
+        required_headers:
+          type: array
+          items:
+            type: string
+        optional_headers:
+          type: array
+          items:
+            type: string
+
+    DashboardSummaryResponse:
+      type: object
+      properties:
+        data:
+          $ref: "#/components/schemas/DashboardSummary"
+
+    DashboardSummary:
+      type: object
+      properties:
+        gmv:
+          type: number
+          format: double
+        order_gmv:
+          type: number
+          format: double
+        live_gmv:
+          type: number
+          format: double
+        video_gmv:
+          type: number
+          format: double
+        refund:
+          type: number
+          format: double
+        commission:
+          type: number
+          format: double
+        ads_commission:
+          type: number
+          format: double
+        affiliates:
+          type: integer
+          format: int64
+        orders:
+          type: integer
+          format: int64
+        videos:
+          type: integer
+          format: int64
+        lives:
+          type: integer
+          format: int64
+        product_sold:
+          type: number
+          format: double
+        products:
+          type: integer
+          format: int64
+
+    AffiliateMetricListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/AffiliateMetric"
+
+    AffiliateMetric:
+      type: object
+      properties:
+        affiliate:
+          type: string
+        gmv:
+          type: number
+          format: double
+        orders:
+          type: integer
+          format: int64
+        product_sold:
+          type: number
+          format: double
+        refund:
+          type: number
+          format: double
+        commission:
+          type: number
+          format: double
+        tier:
+          type: string
+
+    VideoMetricListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/VideoMetric"
+
+    VideoMetric:
+      type: object
+      properties:
+        video_id:
+          type: string
+        video_name:
+          type: string
+        upload_date:
+          type: string
+          format: date-time
+          nullable: true
+        username:
+          type: string
+        gmv:
+          type: number
+          format: double
+        orders:
+          type: number
+          format: double
+        product_sold:
+          type: number
+          format: double
+        commission:
+          type: number
+          format: double
+        impressions:
+          type: number
+          format: double
+        ctr:
+          type: number
+          format: double
+        link_video:
+          type: string
+          format: uri
+
+    LiveMetricListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/LiveMetric"
+
+    LiveMetric:
+      type: object
+      properties:
+        live_id:
+          type: string
+        title:
+          type: string
+        creator:
+          type: string
+        start_time:
+          type: string
+          format: date-time
+          nullable: true
+        gmv:
+          type: number
+          format: double
+        orders:
+          type: number
+          format: double
+        product_sold:
+          type: number
+          format: double
+        duration_minutes:
+          type: number
+          format: double
+        commission:
+          type: number
+          format: double
+
+    ProductMetricListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProductMetric"
+
+    ProductMetric:
+      type: object
+      properties:
+        product_id:
+          type: string
+        product_name:
+          type: string
+        gmv:
+          type: number
+          format: double
+        orders:
+          type: integer
+          format: int64
+        product_sold:
+          type: number
+          format: double
+        commission:
+          type: number
+          format: double
+
+    TierSummaryResponse:
+      type: object
+      properties:
+        data:
+          $ref: "#/components/schemas/TierSummary"
+
+    TierSummary:
+      type: object
+      properties:
+        period:
+          type: string
+          enum:
+            - weekly
+            - monthly
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/AffiliateMetric"
+        distribution:
+          type: array
+          items:
+            $ref: "#/components/schemas/TierBucket"
+
+    TierBucket:
+      type: object
+      properties:
+        tier:
+          type: string
+        affiliates:
+          type: integer
+          format: int64
+        gmv:
+          type: number
+          format: double
+
+    TierConfigListResponse:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/TierConfig"
+
+    ReplaceTiersRequest:
+      type: object
+      required:
+        - tiers
+      properties:
+        tiers:
+          type: array
+          items:
+            $ref: "#/components/schemas/TierConfigInput"
+
+    TierConfigInput:
+      type: object
+      required:
+        - period
+        - name
+        - min_gmv
+      properties:
+        period:
+          type: string
+          enum:
+            - weekly
+            - monthly
+        name:
+          type: string
+          example: Nano
+        min_gmv:
+          type: number
+          format: double
+        max_gmv:
+          type: number
+          format: double
+          nullable: true
+        sort_order:
+          type: integer
+          example: 1
+
+    TierConfig:
+      allOf:
+        - $ref: "#/components/schemas/TierConfigInput"
+        - type: object
+          properties:
+            id:
+              type: integer
+              format: int64
+            created_at:
+              type: string
+              format: date-time
+            updated_at:
+              type: string
+              format: date-time

@@ -1,0 +1,48 @@
+func mapOrderRow(row []string, headers map[string]int, importID uint) (models.Order, *rowError) {
+	orderID := value(row, headers, "ID Pesanan")
+	if orderID == "" {
+		return models.Order{}, &rowError{message: "ID Pesanan kosong", rawKey: ""}
+	}
+	dateReport, err := dateValue(row, headers, "Date Report")
+	if err != nil || dateReport == nil {
+		return models.Order{}, &rowError{message: "Date Report tidak valid", rawKey: orderID}
+	}
+
+	return models.Order{
+		ImportID:                           importID,
+		DateReport:                         dateReport,
+		Channel:                            value(row, headers, "Channel"),
+		OrderID:                            orderID,
+		ProductID:                          value(row, headers, "ID Produk"),
+		ProductName:                        value(row, headers, "Produk"),
+		SKUID:                              value(row, headers, "ID SKU"),
+		Price:                              number(row, headers, "Harga"),
+		PaymentAmount:                      number(row, headers, "Payment Amount"),
+		Currency:                           value(row, headers, "Mata Uang"),
+		Quantity:                           number(row, headers, "Kuantitas"),
+		RefundFull:                         parseBoolID(value(row, headers, "Pengembalian barang atau dana penuh")),
+		PaymentMethod:                      value(row, headers, "Metode Pembayaran"),
+		OrderStatus:                        value(row, headers, "Status Pesanan"),
+		CreatorUsername:                    value(row, headers, "Nama pengguna kreator"),
+		ContentType:                        value(row, headers, "Jenis Konten"),
+		ContentID:                          value(row, headers, "ID Konten"),
+		CommissionModel:                    value(row, headers, "commission model"),
+		StandardCommissionPercent:          number(row, headers, "Persentase komisi standar"),
+		EstimatedCommissionReference:       number(row, headers, "Est. Acuan Komisi"),
+		EstimatedStandardCommissionPayment: number(row, headers, "Perkiraan pembayaran komisi standar"),
+		ActualCommissionReference:          number(row, headers, "Acuan Komisi Aktual"),
+		ActualCommissionPayment:            number(row, headers, "Pembayaran Komisi Aktual"),
+		ShopAdsCommissionPercent:           number(row, headers, "Persentase komisi Iklan Toko"),
+		EstimatedShopAdsCommissionPayment:  number(row, headers, "Perkiraan pembayaran komisi Iklan Toko"),
+		ActualShopAdsCommissionPayment:     number(row, headers, "Pembayaran komisi Iklan Toko aktual"),
+		EstimatedSharedCreatorBonus:        number(row, headers, "Perkiraan bonus yang ditanggung bersama untuk kreator"),
+		ActualSharedCreatorBonus:           number(row, headers, "Bonus sebenarnya yang ditanggung bersama untuk kreator"),
+		CreatedTime:                        optionalDate(row, headers, "Waktu Dibuat"),
+		PaymentTime:                        optionalDate(row, headers, "Waktu Pembayaran"),
+		DeliveryTime:                       optionalDate(row, headers, "Order Delivery Time"),
+		CommissionPaidTime:                 optionalDate(row, headers, "Waktu Komisi Dibayar"),
+		Platform:                           value(row, headers, "Platform"),
+		ActualPurchaseValue:                number(row, headers, "Nilai Pembelian Aktual"),
+		ReturnValue:                        number(row, headers, "Nilai Pengembalian"),
+	}, nil
+}
