@@ -609,9 +609,10 @@ func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]
 
 	existingMap := make(map[string]models.Video)
 
+	// [FIX BUG NO 1]: Gunakan videoIDs di dalam klausa IN
 	if len(videoIDs) > 0 {
 		var existingVideos []models.Video
-		if err := db.Where("video_id IN ?", existingVideos).Find(&existingVideos).Error; err == nil {
+		if err := db.Where("video_id IN ?", videoIDs).Find(&existingVideos).Error; err == nil {
 			for _, ev := range existingVideos {
 				existingMap[ev.VideoID] = ev
 			}
@@ -623,44 +624,68 @@ func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]
 		rowNumber := item.rowNumber
 
 		if existing, exists := existingMap[video.VideoID]; exists {
-			// [UPDATE PENTING]: Timpa data JIKA GMV dari file ini lebih besar dari database
-			// ATAU jika GMV di database masih 0.
-			if video.GMV > existing.GMV || existing.GMV == 0 {
-				db.Model(&existing).Where("video_id = ?", video.VideoID).Updates(models.Video{
-					GMV:                 video.GMV,
-					AffiliateOrders:     video.AffiliateOrders,
-					Impressions:         video.Impressions,
-					Likes:               video.Likes,
-					Comments:            video.Comments,
-					CTR:                 video.CTR,
-					AffiliateItemsSold:  video.AffiliateItemsSold,
-					EstimatedCommission: video.EstimatedCommission,
-					GPM:                 video.GPM,
-				})
+			// [LOGIKA MERGE GREATEST]: Bandingkan setiap matrik, ambil angka yang paling tinggi
+			isUpdated := false
+			updateData := existing // Salin data lama sebagai base
+
+			if video.GMV > updateData.GMV {
+				updateData.GMV = video.GMV
+				isUpdated = true
+			}
+			if video.AffiliateOrders > updateData.AffiliateOrders {
+				updateData.AffiliateOrders = video.AffiliateOrders
+				isUpdated = true
+			}
+			if video.Impressions > updateData.Impressions {
+				updateData.Impressions = video.Impressions
+				isUpdated = true
+			}
+			if video.Likes > updateData.Likes {
+				updateData.Likes = video.Likes
+				isUpdated = true
+			}
+			if video.Comments > updateData.Comments {
+				updateData.Comments = video.Comments
+				isUpdated = true
+			}
+			if video.AffiliateItemsSold > updateData.AffiliateItemsSold {
+				updateData.AffiliateItemsSold = video.AffiliateItemsSold
+				isUpdated = true
+			}
+			if video.EstimatedCommission > updateData.EstimatedCommission {
+				updateData.EstimatedCommission = video.EstimatedCommission
+				isUpdated = true
+			}
+			// Kalkulasi ulang CTR jika ada perubahan
+			if video.CTR > 0 && video.CTR > updateData.CTR {
+				updateData.CTR = video.CTR
+				isUpdated = true
+			}
+
+			if isUpdated {
+				db.Model(&existing).Where("video_id = ?", video.VideoID).Updates(updateData)
 
 				payload.successRows++
 				payload.logs = append(payload.logs, importLog(
 					importID, sheet, rowNumber, models.LogLevelInfo,
-					fmt.Sprintf("Video ID %s di-update: GMV diperbarui menjadi %v", video.VideoID, video.GMV),
+					fmt.Sprintf("Video ID %s di-update/merge dengan metrik tertinggi", video.VideoID),
 					video.VideoID,
 				))
 
-				// Update map memori supaya baris duplikat di file yg sama nggak nimpa balik pake data kosong
-				existing.GMV = video.GMV
-				existingMap[video.VideoID] = existing
-
-				continue
+				// Update map di memori biar tidak ketimpa ulang oleh baris yg sama
+				existingMap[video.VideoID] = updateData
 			} else {
 				payload.skippedRows++
 				payload.logs = append(payload.logs, importLog(
 					importID, sheet, rowNumber, models.LogLevelWarn,
-					fmt.Sprintf("Video ID %s di-skip: GMV di database sudah lebih besar atau sama", video.VideoID),
+					fmt.Sprintf("Video ID %s di-skip: Metrik di database sudah lebih besar/sama", video.VideoID),
 					video.VideoID,
 				))
-				continue
 			}
+			continue
 		}
 
+		// Jika data benar-benar baru, masuk payload.videos untuk di-insert masal nanti
 		payload.successRows++
 		payload.videos = append(payload.videos, video)
 		if video.CreatorUsername != "" {
