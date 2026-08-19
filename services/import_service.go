@@ -9,10 +9,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xuri/excelize/v2"
@@ -50,6 +52,7 @@ type rowError struct {
 }
 
 var videoIDPattern = regexp.MustCompile(`/video/([0-9]+)`)
+var summaryMutex sync.Mutex
 
 const (
 	orderBatchSize     = 5
@@ -93,18 +96,14 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 		reader := csv.NewReader(bytes.NewReader(data))
 		reader.LazyQuotes = true
 
-		rows, err := reader.ReadAll()
+		// [FIX MEMORY BOMB]: 1. Baca baris pertama secara stream sebagai Header
+		headerRow, err := reader.Read()
 		if err != nil {
-			s.failImport(ctx, importRecord, fmt.Errorf("file CSV tidak bisa dibaca: %w", err))
+			s.failImport(ctx, importRecord, fmt.Errorf("file CSV kosong atau gagal dibaca: %w", err))
 			return
 		}
 
-		if len(rows) < 2 {
-			s.failImport(ctx, importRecord, errors.New("file CSV kosong atau hanya berisi header"))
-			return
-		}
-
-		headers := headerIndex(rows[0])
+		headers := headerIndex(headerRow)
 		sheetType := classifySheet("orders", headers, importType)
 
 		if sheetType != models.ImportTypeOrders {
@@ -112,7 +111,34 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 			return
 		}
 
-		payload.merge(parseOrders("orders", rows, headers, importRecord.ID, marketplace))
+		// 2. Siapkan keranjang (batch). Kita taruh headerRow di index 0
+		// karena fungsi parseOrders lu nge-skip index 0 (mulai loop dari i := 1)
+		batch := [][]string{headerRow}
+		const chunkSize = 1000 // Proses per 1000 baris biar RAM selalu aman
+
+		// 3. Looping streaming: baca baris per baris sampai habis (EOF)
+		for {
+			row, err := reader.Read()
+			if err == io.EOF {
+				break // Selesai baca seluruh file
+			}
+			if err != nil {
+				continue // Skip baris yang korup
+			}
+
+			batch = append(batch, row)
+
+			// 4. Kalau keranjang udah lebih dari 1000 baris, lempar ke parseOrders, lalu RESET!
+			if len(batch) > chunkSize {
+				payload.merge(parseOrders("orders", batch, headers, importRecord.ID, marketplace))
+				batch = [][]string{headerRow} // Kosongin keranjang, sisakan headernya aja
+			}
+		}
+
+		// 5. Jangan lupa proses sisa baris terakhir yang jumlahnya nggak genap 1000
+		if len(batch) > 1 {
+			payload.merge(parseOrders("orders", batch, headers, importRecord.ID, marketplace))
+		}
 
 	} else {
 		workbook, err := excelize.OpenReader(bytes.NewReader(data))
@@ -176,6 +202,9 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 
 // --- FUNGSI BARU: Generate Rekap Harian Affiliate ---
 func (s *ImportService) GenerateAffiliateSummaries(ctx context.Context) error {
+
+	summaryMutex.Lock()
+	defer summaryMutex.Unlock()
 	// 1. Rekap Data Orders
 	queryOrders := `
 		INSERT INTO affiliate_order_summaries (summary_date, username, marketplace, total_gmv, total_orders, total_refund, total_product_sold, total_commission, updated_at)
