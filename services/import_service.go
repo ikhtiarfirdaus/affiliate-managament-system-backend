@@ -366,53 +366,41 @@ func saveImportPayload(tx *gorm.DB, payload importPayload) error {
 			return fmt.Errorf("simpan master product: %w", err)
 		}
 	}
+
+	// [FIX BUG NO 2]: Hapus logika Delete by Date Range.
+	// Langsung gunakan klausa Upsert (OnConflict) berdasarkan order_id.
 	if len(payload.orders) > 0 {
-		var minDate, maxDate time.Time
-		// Kita butuh tau marketplace apa yang lagi di-import untuk filter delete
-		var currentMarketplace string
-
-		for i, order := range payload.orders {
-			if order.DateReport != nil {
-				if i == 0 || order.DateReport.Before(minDate) {
-					minDate = *order.DateReport
-				}
-				if i == 0 || order.DateReport.After(maxDate) {
-					maxDate = *order.DateReport
-				}
-			}
-			// Asumsinya semua order dalam 1 file berasal dari marketplace yang sama
-			if currentMarketplace == "" && order.Marketplace != "" {
-				currentMarketplace = order.Marketplace
-			}
-		}
-
-		if !minDate.IsZero() && !maxDate.IsZero() && currentMarketplace != "" {
-			// [UPDATE PENTING]: Tambahkan filter marketplace saat menghapus data lama!
-			// Agar saat import data Shopee, data TikTok di tanggal yang sama tidak ikut terhapus.
-			if err := tx.Where("date_report >= ? AND date_report <= ? AND marketplace = ?", minDate, maxDate, currentMarketplace).Delete(&models.Order{}).Error; err != nil {
-				return fmt.Errorf("gagal menghapus data lama untuk periode tersebut: %w", err)
-			}
-		}
-
-		if err := tx.CreateInBatches(&payload.orders, orderBatchSize).Error; err != nil {
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "order_id"}}, // Kolom unik acuan
+			UpdateAll: true,                                // Timpa data dengan yang terbaru jika order_id sudah ada
+		}).CreateInBatches(&payload.orders, orderBatchSize).Error; err != nil {
 			return fmt.Errorf("simpan orders: %w", err)
 		}
 	}
+
 	if len(payload.lives) > 0 {
-		if err := tx.CreateInBatches(&payload.lives, liveBatchSize).Error; err != nil {
+		// Biar Live juga aman dari duplikat, kita tambahkan Upsert berdasarkan live_id
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "live_id"}},
+			UpdateAll: true,
+		}).CreateInBatches(&payload.lives, liveBatchSize).Error; err != nil {
 			return fmt.Errorf("simpan live: %w", err)
 		}
 	}
+
 	if len(payload.videos) > 0 {
+		// Insert masal untuk video yang benar-benar baru
 		if err := tx.CreateInBatches(&payload.videos, videoBatchSize).Error; err != nil {
 			return fmt.Errorf("simpan video: %w", err)
 		}
 	}
+
 	if len(payload.logs) > 0 {
 		if err := tx.CreateInBatches(&payload.logs, importLogBatchSize).Error; err != nil {
 			return fmt.Errorf("simpan import logs: %w", err)
 		}
 	}
+
 	return nil
 }
 
