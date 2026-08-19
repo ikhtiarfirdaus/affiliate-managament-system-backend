@@ -1388,3 +1388,31 @@ func mapValues[T any](items map[string]T) []T {
 	}
 	return out
 }
+
+func (s *ImportService) LoadHeaderDirectory(ctx context.Context) map[string][]string {
+	var dicts []models.HeaderDirectory
+
+	if err := s.db.WithContext(ctx).Find(&dicts).Error; err != nil || len(dicts) == 0 {
+		return defaultHeaderDirectory()
+	}
+
+	headerMap := make(map[string][]string)
+	for _, d := range dicts {
+		aliases := strings.Split(d.Aliases, ",")
+		for i, alias := range aliases {
+			aliases[i] = strings.TrimSpace(alias)
+		}
+		headerMap[d.TargetField] = aliases
+	}
+	return headerMap
+}
+
+func defaultHeaderDirectory() map[string][]string {
+	return map[string][]string{
+		"video_id":     {"ID Video", "Video ID", "Video Id", "ID Konten", "Content ID", "Item ID", "Video link"},
+		"date_report":  {"Waktu", "Post date", "Date Report", "Upload Date", "Video post date", "Tanggal Posting", "Create Time"},
+		"gmv":          {"GMV dari video (Rp)", "GMV dari video afiliasi", "GMV", "GMV Video", "Shoppable Video GMV", "Revenue"},
+		"order_id":     {"ID Pesanan", "Kode Pesanan"},
+		"creator_name": {"Nama Kreator", "Creator name", "Creator username", "Username", "Creator", "Nama pengguna kreator", "Author"},
+	}
+}
