@@ -55,10 +55,10 @@ var videoIDPattern = regexp.MustCompile(`/video/([0-9]+)`)
 var summaryMutex sync.Mutex
 
 const (
-	orderBatchSize     = 5
-	liveBatchSize      = 10
-	videoBatchSize     = 10
-	importLogBatchSize = 50
+	orderBatchSize     = 500
+	liveBatchSize      = 200
+	videoBatchSize     = 200
+	importLogBatchSize = 200
 )
 
 func NewImportService(db *gorm.DB) *ImportService {
@@ -92,6 +92,19 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 	payload := newPayload()
 	var parseErr error
 
+	dict := s.LoadHeaderDirectory(ctx)
+
+	// [FIX BUG TRANSAKSI]: Buka transaksi SEBELUM parsing dimulai, bukan sesudahnya.
+	// parseWorkbook -> parseVideos butuh melakukan UPDATE langsung ke video yang
+	// sudah ada (merge metrik tertinggi). Kalau itu jalan di luar transaksi (pakai
+	// s.db langsung), lalu tahap simpan orders/lives gagal & di-rollback, video yang
+	// sudah ke-update duluan TIDAK ikut rollback -> data jadi tidak konsisten.
+	tx := s.db.WithContext(ctx).Begin()
+	if tx.Error != nil {
+		s.failImport(ctx, importRecord, tx.Error)
+		return
+	}
+
 	if strings.HasSuffix(strings.ToLower(importRecord.FileName), ".csv") {
 		reader := csv.NewReader(bytes.NewReader(data))
 		reader.LazyQuotes = true
@@ -99,6 +112,7 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 		// [FIX MEMORY BOMB]: 1. Baca baris pertama secara stream sebagai Header
 		headerRow, err := reader.Read()
 		if err != nil {
+			tx.Rollback()
 			s.failImport(ctx, importRecord, fmt.Errorf("file CSV kosong atau gagal dibaca: %w", err))
 			return
 		}
@@ -107,6 +121,7 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 		sheetType := classifySheet("orders", headers, importType)
 
 		if sheetType != models.ImportTypeOrders {
+			tx.Rollback()
 			s.failImport(ctx, importRecord, errors.New("tidak ada sheet yang cocok dengan tipe import dan header yang diharapkan"))
 			return
 		}
@@ -123,42 +138,42 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 				break // Selesai baca seluruh file
 			}
 			if err != nil {
-				continue // Skip baris yang korup
+				// Baris korup tetap dicatat sebagai gagal, bukan hilang diam-diam
+				payload.totalRows++
+				payload.failedRows++
+				payload.logs = append(payload.logs, importLog(importRecord.ID, "orders", 0, models.LogLevelError, "baris CSV gagal dibaca (korup): "+err.Error(), ""))
+				continue
 			}
 
 			batch = append(batch, row)
 
 			// 4. Kalau keranjang udah lebih dari 1000 baris, lempar ke parseOrders, lalu RESET!
 			if len(batch) > chunkSize {
-				payload.merge(parseOrders("orders", batch, headers, importRecord.ID, marketplace))
+				payload.merge(parseOrders("orders", batch, headers, importRecord.ID, marketplace, dict))
 				batch = [][]string{headerRow} // Kosongin keranjang, sisakan headernya aja
 			}
 		}
 
 		// 5. Jangan lupa proses sisa baris terakhir yang jumlahnya nggak genap 1000
 		if len(batch) > 1 {
-			payload.merge(parseOrders("orders", batch, headers, importRecord.ID, marketplace))
+			payload.merge(parseOrders("orders", batch, headers, importRecord.ID, marketplace, dict))
 		}
 
 	} else {
 		workbook, err := excelize.OpenReader(bytes.NewReader(data))
 		if err != nil {
+			tx.Rollback()
 			s.failImport(ctx, importRecord, fmt.Errorf("file Excel tidak bisa dibaca: %w", err))
 			return
 		}
 		defer workbook.Close()
 
-		payload, parseErr = s.parseWorkbook(workbook, importRecord.ID, importType, marketplace)
+		payload, parseErr = s.parseWorkbook(tx, workbook, importRecord.ID, importType, marketplace, dict)
 		if parseErr != nil {
+			tx.Rollback()
 			s.failImport(ctx, importRecord, parseErr)
 			return
 		}
-	}
-
-	tx := s.db.WithContext(ctx).Begin()
-	if tx.Error != nil {
-		s.failImport(ctx, importRecord, tx.Error)
-		return
 	}
 
 	if err := saveImportPayload(tx, payload); err != nil {
@@ -320,7 +335,7 @@ func (s *ImportService) failImport(ctx context.Context, importRecord models.Impo
 	return importRecord, err
 }
 
-func (s *ImportService) parseWorkbook(workbook *excelize.File, importID uint, requestedType string, marketplace string) (importPayload, error) {
+func (s *ImportService) parseWorkbook(tx *gorm.DB, workbook *excelize.File, importID uint, requestedType string, marketplace string, dict map[string][]string) (importPayload, error) {
 	payload := newPayload()
 	matchedSheets := 0
 
@@ -342,11 +357,11 @@ func (s *ImportService) parseWorkbook(workbook *excelize.File, importID uint, re
 
 		switch sheetType {
 		case models.ImportTypeOrders:
-			payload.merge(parseOrders(sheet, rows, headers, importID, marketplace))
+			payload.merge(parseOrders(sheet, rows, headers, importID, marketplace, dict))
 		case models.ImportTypeLive:
 			payload.merge(parseLives(sheet, rows, headers, importID))
 		case models.ImportTypeVideo:
-			payload.merge(parseVideos(s.db, sheet, rows, headers, headerRowIdx, importID, requestedType))
+			payload.merge(parseVideos(tx, sheet, rows, headers, headerRowIdx, importID, requestedType, dict))
 		}
 	}
 
@@ -400,8 +415,8 @@ func saveImportPayload(tx *gorm.DB, payload importPayload) error {
 	// Langsung gunakan klausa Upsert (OnConflict) berdasarkan order_id.
 	if len(payload.orders) > 0 {
 		if err := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "order_id"}}, // Kolom unik acuan
-			UpdateAll: true,                                // Timpa data dengan yang terbaru jika order_id sudah ada
+			Columns:   []clause.Column{{Name: "order_id"}, {Name: "product_id"}, {Name: "sku_id"}},
+			UpdateAll: true,
 		}).CreateInBatches(&payload.orders, orderBatchSize).Error; err != nil {
 			return fmt.Errorf("simpan orders: %w", err)
 		}
@@ -486,15 +501,57 @@ func saveProducts(tx *gorm.DB, products []models.Product) error {
 	return nil
 }
 
-func parseOrders(sheet string, rows [][]string, headers map[string]int, importID uint, marketplace string) importPayload {
+func parseOrders(sheet string, rows [][]string, headers map[string]int, importID uint, marketplace string, dict map[string][]string) importPayload {
 	payload := newPayload()
-	if missing := missingHeaders(headers, requiredOrderHeaders()); len(missing) > 0 {
-		payload.logs = append(payload.logs, importLog(importID, sheet, 1, models.LogLevelError, "header orders kurang: "+strings.Join(missing, ", "), ""))
+
+	// 1. Definisikan field wajib standar beserta fallback-nya
+	requiredFields := map[string][]string{
+		"order_id":       {"ID Pesanan", "Kode Pesanan", "Nomor Transaksi"},
+		"product_id":     {"ID Produk", "Kode Produk", "Product ID"},
+		"product_name":   {"Produk", "Nama Produk", "Item Name", "Nama Barang"},
+		"payment_amount": {"Payment Amount", "Nilai Pembelian(Rp)", "Subtotal"},
+		"quantity":       {"Kuantitas", "Jumlah", "Qty"},
+		"creator_name":   {"Nama pengguna kreator", "Username Affiliate", "Nama Affiliate"},
+	}
+
+	var missing []string
+
+	// 2. Validasi yang lebih luwes: Cek di map headers langsung
+	for fieldKey, defaultAliases := range requiredFields {
+		aliases, exists := dict[fieldKey]
+		if !exists || len(aliases) == 0 {
+			aliases = defaultAliases
+		}
+
+		found := false
+
+		// Cek apakah key (seperti "quantity" atau "product_name") ada di map hasil headerIndex
+		if _, ok := headers[fieldKey]; ok {
+			found = true
+		} else {
+			// Kalau key-nya ngga ada, baru kita cari pakai alias
+			for _, alias := range aliases {
+				if _, ok := headers[normalizeHeader(alias)]; ok {
+					found = true
+					break
+				}
+			}
+		}
+
+		if !found {
+			missing = append(missing, fieldKey)
+		}
+	}
+
+	// 3. Jika ada header wajib yang tidak ditemukan, catat log error
+	if len(missing) > 0 {
+		payload.logs = append(payload.logs, importLog(importID, sheet, 1, models.LogLevelError, "header orders kurang atau tidak dikenali kamus: "+strings.Join(missing, ", "), ""))
 		payload.failedRows = max(0, len(rows)-1)
 		payload.totalRows = payload.failedRows
 		return payload
 	}
 
+	// ... (sisa kode di bawahnya biarkan sama persis seperti file lu sebelumnya)
 	for i := 1; i < len(rows); i++ {
 		rowNumber := i + 1
 		row := rows[i]
@@ -502,7 +559,7 @@ func parseOrders(sheet string, rows [][]string, headers map[string]int, importID
 			continue
 		}
 		payload.totalRows++
-		order, rowErr := mapOrderRow(row, headers, importID, marketplace)
+		order, rowErr := mapOrderRow(row, headers, importID, marketplace, dict)
 		if rowErr != nil {
 			payload.failedRows++
 			payload.logs = append(payload.logs, importLog(importID, sheet, rowNumber, models.LogLevelError, rowErr.message, rowErr.rawKey))
@@ -512,7 +569,6 @@ func parseOrders(sheet string, rows [][]string, headers map[string]int, importID
 		payload.orders = append(payload.orders, order)
 
 		if order.CreatorUsername != "" {
-			// [UPDATE]: Gunakan key unik gabungan Username & Marketplace di map memori
 			affKey := order.CreatorUsername + "_" + order.Marketplace
 			payload.affiliates[affKey] = models.Affiliate{
 				Username:    order.CreatorUsername,
@@ -525,6 +581,15 @@ func parseOrders(sheet string, rows [][]string, headers map[string]int, importID
 		}
 	}
 	return payload
+}
+
+// Helper kecil untuk mengambil semua key yang sudah dinormalisasi dari headers map
+func normalizeKeys(headers map[string]int) []string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, normalizeHeader(k))
+	}
+	return keys
 }
 
 func parseLives(sheet string, rows [][]string, headers map[string]int, importID uint) importPayload {
@@ -558,7 +623,7 @@ func parseLives(sheet string, rows [][]string, headers map[string]int, importID 
 	return payload
 }
 
-func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]int, headerRowIdx int, importID uint, requestedType string) importPayload {
+func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]int, headerRowIdx int, importID uint, requestedType string, dict map[string][]string) importPayload {
 	payload := newPayload()
 	if missing := missingVideoHeaders(headers); len(missing) > 0 {
 		payload.logs = append(payload.logs, importLog(importID, sheet, 1, models.LogLevelError, "header video kurang: "+strings.Join(missing, ", "), ""))
@@ -602,7 +667,7 @@ func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]
 			continue
 		}
 
-		video, rowErr := mapVideoRow(row, headers, importID, requestedType)
+		video, rowErr := mapVideoRow(row, headers, importID, requestedType, dict)
 		if rowErr != nil {
 			level := models.LogLevelError
 			if rowErr.message == "Video link atau Video ID kosong" {
@@ -716,24 +781,29 @@ func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]
 	return payload
 }
 
-func mapOrderRow(row []string, headers map[string]int, importID uint, marketplace string) (models.Order, *rowError) {
-	orderID := valueAny(row, headers, "ID Pesanan", "Kode Pesanan")
+func mapOrderRow(row []string, headers map[string]int, importID uint, marketplace string, dict map[string][]string) (models.Order, *rowError) {
+	orderID := getValFromDict(row, headers, dict, "order_id", "ID Pesanan", "Kode Pesanan")
 	if orderID == "" {
 		return models.Order{}, &rowError{message: "ID Pesanan / Kode Pesanan kosong", rawKey: ""}
 	}
 
-	dateReport, err := dateValueAny(row, headers, true, "Date Report", "Waktu Dibuat", "Waktu Pembayaran", "Waktu Komisi Dibayar", "Waktu Pesanan")
+	// Logika kamus untuk tanggal (Date Report)
+	dateReportAliases, ok := dict["order_date_report"]
+	if !ok || len(dateReportAliases) == 0 {
+		dateReportAliases = []string{"Date Report", "Waktu Dibuat", "Waktu Pembayaran", "Waktu Komisi Dibayar", "Waktu Pesanan"}
+	}
+	dateReport, err := dateValueAny(row, headers, true, dateReportAliases...)
 	if err != nil || dateReport == nil {
 		return models.Order{}, &rowError{message: "Waktu / Tanggal tidak valid", rawKey: orderID}
 	}
 
-	channelVal := value(row, headers, "Channel")
+	channelVal := getValFromDict(row, headers, dict, "order_channel", "Channel")
 	if channelVal == "" {
 		channelVal = marketplace + " Shop"
 	}
 
-	priceVal := numberAny(row, headers, "Harga", "Harga(Rp)")
-	paymentVal := numberAny(row, headers, "Payment Amount", "Nilai Pembelian(Rp)")
+	priceVal := getFloatFromDict(row, headers, dict, "price", "Harga", "Harga(Rp)")
+	paymentVal := getFloatFromDict(row, headers, dict, "payment_amount", "Payment Amount", "Nilai Pembelian(Rp)")
 
 	var actualPurchase float64
 	var returnValue float64
@@ -743,17 +813,15 @@ func mapOrderRow(row []string, headers map[string]int, importID uint, marketplac
 
 	if strings.EqualFold(marketplace, "Shopee") {
 		actualPurchase = paymentVal
-		returnValue = number(row, headers, "Jumlah Pengembalian(Rp)")
+		returnValue = getFloatFromDict(row, headers, dict, "shopee_return_value", "Jumlah Pengembalian(Rp)")
 
-		// UBAH JADI EXACT MATCH PAKAI fungsi number() BUKAN numberAny()!
-		actualCommission = number(row, headers, "Estimasi Komisi Affiliate per Pesanan(Rp)")
-		actualAdsCommission = number(row, headers, "Estimasi Komisi MCN per Pesanan(Rp)")
-
-		qtyVal = number(row, headers, "Jumlah")
+		actualCommission = getFloatFromDict(row, headers, dict, "shopee_estimated_commission", "Estimasi Komisi Affiliate per Pesanan(Rp)")
+		actualAdsCommission = getFloatFromDict(row, headers, dict, "shopee_estimated_mcn_commission", "Estimasi Komisi MCN per Pesanan(Rp)")
+		qtyVal = getFloatFromDict(row, headers, dict, "shopee_qty", "Jumlah")
 	} else {
-		// Logika TikTok yang lama
-		refundFullStr := strings.TrimSpace(value(row, headers, "Pengembalian barang atau dana penuh"))
-		orderStatus := strings.TrimSpace(value(row, headers, "Status Pesanan"))
+		// Logika TikTok
+		refundFullStr := strings.TrimSpace(getValFromDict(row, headers, dict, "tiktok_refund_full", "Pengembalian barang atau dana penuh"))
+		orderStatus := strings.TrimSpace(getValFromDict(row, headers, dict, "order_status", "Status Pesanan"))
 
 		isNotRefund := strings.EqualFold(refundFullStr, "Tidak") || refundFullStr == ""
 		isValidStatus := strings.EqualFold(orderStatus, "Sudah dibayar") ||
@@ -775,9 +843,30 @@ func mapOrderRow(row []string, headers map[string]int, importID uint, marketplac
 			returnValue = 0
 		}
 
-		actualCommission = number(row, headers, "Pembayaran Komisi Aktual")
-		actualAdsCommission = number(row, headers, "Pembayaran komisi Iklan Toko aktual")
-		qtyVal = numberAny(row, headers, "Kuantitas", "Jumlah")
+		actualCommission = getFloatFromDict(row, headers, dict, "tiktok_actual_commission", "Pembayaran Komisi Aktual")
+		actualAdsCommission = getFloatFromDict(row, headers, dict, "tiktok_actual_ads_commission", "Pembayaran komisi Iklan Toko aktual")
+		qtyVal = getFloatFromDict(row, headers, dict, "order_qty", "Kuantitas", "Jumlah")
+	}
+
+	// Persiapan alias untuk kolom tanggal opsional
+	createdTimeAliases := dict["order_created_time"]
+	if len(createdTimeAliases) == 0 {
+		createdTimeAliases = []string{"Waktu Dibuat", "Waktu Pesanan"}
+	}
+
+	paymentTimeAliases := dict["order_payment_time"]
+	if len(paymentTimeAliases) == 0 {
+		paymentTimeAliases = []string{"Waktu Pembayaran", "Waktu Pesanan Terverifikasi"}
+	}
+
+	deliveryTimeAliases := dict["order_delivery_time"]
+	if len(deliveryTimeAliases) == 0 {
+		deliveryTimeAliases = []string{"Order Delivery Time"}
+	}
+
+	commissionPaidTimeAliases := dict["order_commission_paid_time"]
+	if len(commissionPaidTimeAliases) == 0 {
+		commissionPaidTimeAliases = []string{"Waktu Komisi Dibayar", "Waktu Pemotongan"}
 	}
 
 	return models.Order{
@@ -785,39 +874,40 @@ func mapOrderRow(row []string, headers map[string]int, importID uint, marketplac
 		DateReport:    dateReport,
 		Channel:       channelVal,
 		OrderID:       orderID,
-		ProductID:     valueAny(row, headers, "ID Produk", "Kode Produk"),
-		ProductName:   valueAny(row, headers, "Produk", "Nama Produk"),
-		SKUID:         value(row, headers, "ID SKU"),
+		ProductID:     getValFromDict(row, headers, dict, "product_id", "ID Produk", "Kode Produk"),
+		ProductName:   getValFromDict(row, headers, dict, "product_name", "Produk", "Nama Produk"),
+		SKUID:         getValFromDict(row, headers, dict, "sku_id", "ID SKU"),
 		Price:         priceVal,
 		PaymentAmount: paymentVal,
-		Currency:      value(row, headers, "Mata Uang"),
+		Currency:      getValFromDict(row, headers, dict, "currency", "Mata Uang"),
 		Quantity:      qtyVal,
-		OrderStatus:   valueAny(row, headers, "Status Pesanan"),
+		OrderStatus:   getValFromDict(row, headers, dict, "order_status", "Status Pesanan"),
 		RefundFull:    returnValue > 0,
 
-		PaymentMethod:   value(row, headers, "Metode Pembayaran"),
-		CreatorUsername: valueAny(row, headers, "Nama pengguna kreator", "Username Affiliate", "Nama Affiliate"),
-		ContentType:     value(row, headers, "Jenis Konten"),
-		ContentID:       value(row, headers, "ID Konten"),
-		CommissionModel: valueAny(row, headers, "commission model", "Jenis Promo"),
+		PaymentMethod:   getValFromDict(row, headers, dict, "payment_method", "Metode Pembayaran"),
+		CreatorUsername: getValFromDict(row, headers, dict, "creator_username", "Nama pengguna kreator", "Username Affiliate", "Nama Affiliate"),
+		ContentType:     getValFromDict(row, headers, dict, "content_type", "Jenis Konten"),
+		ContentID:       getValFromDict(row, headers, dict, "content_id", "ID Konten"),
+		CommissionModel: getValFromDict(row, headers, dict, "commission_model", "commission model", "Jenis Promo"),
 
-		StandardCommissionPercent:          numberAny(row, headers, "Persentase komisi standar", "Persentase Komisi Affiliate per Produk"),
-		EstimatedStandardCommissionPayment: numberAny(row, headers, "Perkiraan pembayaran komisi standar", "Estimasi Komisi Affiliate per Pesanan(Rp)"),
-		ShopAdsCommissionPercent:           numberAny(row, headers, "Persentase komisi Iklan Toko", "Persentase Komisi MCN per Produk"),
-		EstimatedShopAdsCommissionPayment:  numberAny(row, headers, "Perkiraan pembayaran komisi Iklan Toko", "Estimasi Komisi MCN per Pesanan(Rp)"),
+		StandardCommissionPercent:          getFloatFromDict(row, headers, dict, "standard_commission_percent", "Persentase komisi standar", "Persentase Komisi Affiliate per Produk"),
+		EstimatedStandardCommissionPayment: getFloatFromDict(row, headers, dict, "est_standard_commission", "Perkiraan pembayaran komisi standar", "Estimasi Komisi Affiliate per Pesanan(Rp)"),
+		ShopAdsCommissionPercent:           getFloatFromDict(row, headers, dict, "shop_ads_commission_percent", "Persentase komisi Iklan Toko", "Persentase Komisi MCN per Produk"),
+		EstimatedShopAdsCommissionPayment:  getFloatFromDict(row, headers, dict, "est_shop_ads_commission", "Perkiraan pembayaran komisi Iklan Toko", "Estimasi Komisi MCN per Pesanan(Rp)"),
 
-		EstimatedCommissionReference:   numberAny(row, headers, "Est. Acuan Komisi", "Estimasi Komisi per Pesanan(Rp)"),
-		ActualCommissionReference:      number(row, headers, "Acuan Komisi Aktual"),
-		ActualCommissionPayment:        actualCommission,    // <-- Menggunakan variabel hasil mapping Shopee/TikTok
-		ActualShopAdsCommissionPayment: actualAdsCommission, // <-- Menggunakan variabel hasil mapping Shopee/TikTok
-		EstimatedSharedCreatorBonus:    number(row, headers, "Perkiraan bonus yang ditanggung bersama untuk kreator"),
-		ActualSharedCreatorBonus:       number(row, headers, "Bonus sebenarnya yang ditanggung bersama untuk kreator"),
-		CreatedTime:                    optionalDateAny(row, headers, true, "Waktu Dibuat", "Waktu Pesanan"),
-		PaymentTime:                    optionalDateAny(row, headers, true, "Waktu Pembayaran", "Waktu Pesanan Terverifikasi"),
-		DeliveryTime:                   optionalDate(row, headers, true, "Order Delivery Time"),
-		CommissionPaidTime:             optionalDateAny(row, headers, true, "Waktu Komisi Dibayar", "Waktu Pemotongan"),
-		Platform:                       valueAny(row, headers, "Platform"),
-		TrafficChannel:                 valueAny(row, headers, "Platform"),
+		EstimatedCommissionReference:   getFloatFromDict(row, headers, dict, "est_commission_reference", "Est. Acuan Komisi", "Estimasi Komisi per Pesanan(Rp)"),
+		ActualCommissionReference:      getFloatFromDict(row, headers, dict, "actual_commission_reference", "Acuan Komisi Aktual"),
+		ActualCommissionPayment:        actualCommission,
+		ActualShopAdsCommissionPayment: actualAdsCommission,
+		EstimatedSharedCreatorBonus:    getFloatFromDict(row, headers, dict, "est_shared_creator_bonus", "Perkiraan bonus yang ditanggung bersama untuk kreator"),
+		ActualSharedCreatorBonus:       getFloatFromDict(row, headers, dict, "actual_shared_creator_bonus", "Bonus sebenarnya yang ditanggung bersama untuk kreator"),
+
+		CreatedTime:        optionalDateAny(row, headers, true, createdTimeAliases...),
+		PaymentTime:        optionalDateAny(row, headers, true, paymentTimeAliases...),
+		DeliveryTime:       optionalDateAny(row, headers, true, deliveryTimeAliases...),
+		CommissionPaidTime: optionalDateAny(row, headers, true, commissionPaidTimeAliases...),
+		Platform:           getValFromDict(row, headers, dict, "platform", "Platform"),
+		TrafficChannel:     getValFromDict(row, headers, dict, "traffic_channel", "Platform"),
 
 		ActualPurchaseValue: actualPurchase,
 		ReturnValue:         returnValue,
@@ -855,25 +945,17 @@ func mapLiveRow(row []string, headers map[string]int, importID uint) (models.Liv
 	}, nil
 }
 
-func mapVideoRow(row []string, headers map[string]int, importID uint, requestedType string) (models.Video, *rowError) {
-	getVal := func(headerNames ...string) string {
-		return valueAny(row, headers, headerNames...)
-	}
+func mapVideoRow(row []string, headers map[string]int, importID uint, requestedType string, dict map[string][]string) (models.Video, *rowError) {
 
-	getFloat := func(headerNames ...string) float64 {
-		raw := getVal(headerNames...)
-		val, _ := parseNumber(raw)
-		return val
-	}
-
-	username := getVal("Nama Kreator", "Creator name", "Creator username", "Username", "Creator", "Nama pengguna kreator", "Author")
-	videoID := getVal("ID Video", "Video ID", "Video Id", "ID Konten", "Content ID", "Item ID")
+	// SEKARANG KITA BISA PANGGIL KEY DINAMIS DARI DATABASE!
+	username := getValFromDict(row, headers, dict, "creator_name", "Nama Kreator", "Creator name", "Creator username", "Username", "Creator", "Nama pengguna kreator", "Author")
+	videoID := getValFromDict(row, headers, dict, "video_id", "ID Video", "Video ID", "Video Id", "ID Konten", "Content ID", "Item ID")
 
 	var link string
 	if username != "" && videoID != "" {
 		link = fmt.Sprintf("https://www.tiktok.com/@%s/video/%s", username, videoID)
 	} else {
-		link = getVal("Video link", "Link Video", "Video URL", "URL Video", "Tautan Video", "Link")
+		link = getValFromDict(row, headers, dict, "video_link", "Video link", "Link Video", "Video URL", "URL Video", "Tautan Video", "Link")
 	}
 
 	if videoID == "" {
@@ -881,22 +963,22 @@ func mapVideoRow(row []string, headers map[string]int, importID uint, requestedT
 	}
 
 	if link == "" && videoID == "" {
-		rawKey := getVal("Informasi Video", "Video title", "Video name", "Video", "Nama Video", "Judul Video", "Title")
+		rawKey := getValFromDict(row, headers, dict, "video_title", "Informasi Video", "Video title", "Video name", "Video", "Nama Video", "Judul Video", "Title")
 		return models.Video{}, &rowError{message: "Video link atau Video ID kosong", rawKey: rawKey}
 	}
 
-	postDateStr := getVal("Waktu", "Post date", "Date Report", "Upload Date", "Video post date", "Tanggal Posting", "Create Time")
+	postDateStr := getValFromDict(row, headers, dict, "date_report", "Waktu", "Post date", "Date Report", "Upload Date", "Video post date", "Tanggal Posting", "Create Time")
 	dateReportPtr, err := parseFlexibleDate(postDateStr, false)
 	if err != nil || dateReportPtr == nil {
 		return models.Video{}, &rowError{message: fmt.Sprintf("Date Report tidak valid: %v", err), rawKey: videoID}
 	}
 
-	channelVal := getVal("Channel")
+	channelVal := getValFromDict(row, headers, dict, "channel", "Channel")
 	if channelVal == "" {
 		channelVal = "TikTok Shop"
 	}
 
-	source := getVal("Source")
+	source := getValFromDict(row, headers, dict, "source", "Source")
 	if source == "" && (requestedType == models.ImportTypeVideoA || requestedType == models.ImportTypeVideoB) {
 		source = requestedType
 	}
@@ -909,25 +991,25 @@ func mapVideoRow(row []string, headers map[string]int, importID uint, requestedT
 		DateReport:      dateReportPtr,
 		Channel:         channelVal,
 		Source:          source,
-		VideoName:       getVal("Informasi Video", "Video title", "Video name", "Video", "Nama Video", "Judul Video", "Title"),
+		VideoName:       getValFromDict(row, headers, dict, "video_title", "Informasi Video", "Video title", "Video name", "Video", "Nama Video", "Judul Video", "Title"),
 		VideoLink:       link,
 		VideoID:         videoID,
-		VideoPostDate:   optionalDateAny(row, headers, false, "Waktu", "Post date", "Video post date", "Upload Date", "Tanggal Posting", "Create Time"),
+		VideoPostDate:   optionalDateAny(row, headers, false, getValFromDict(row, headers, dict, "date_report", "Waktu", "Post date", "Video post date", "Upload Date", "Tanggal Posting", "Create Time")),
 		CreatorUsername: username,
 
-		GMV:             getFloat("GMV dari video (Rp)", "GMV dari video afiliasi", "GMV", "GMV Video", "Shoppable Video GMV", "Revenue"),
-		AffiliateOrders: getFloat("Pesanan SKU dari video", "Produk yang terjual melalui video", "Pesanan dari video", "Affiliate orders", "Orders", "Pesanan"),
-		Impressions:     getFloat("VV", "Tayangan video", "Shoppable video impressions", "Views", "Impressions", "Video Views"),
-		Likes:           getFloat("Likes", "Suka", "Shoppable video likes"),
-		Comments:        getFloat("Komentar", "Shoppable video comments", "Comments"),
-		CTR:             getFloat("Rasio klik tayang (Video)", "CTR", "Affiliate CTR", "Click-Through Rate"),
+		GMV:             getFloatFromDict(row, headers, dict, "gmv", "GMV dari video (Rp)", "GMV dari video afiliasi", "GMV", "GMV Video", "Shoppable Video GMV", "Revenue"),
+		AffiliateOrders: getFloatFromDict(row, headers, dict, "orders", "Pesanan SKU dari video", "Produk yang terjual melalui video", "Pesanan dari video", "Affiliate orders", "Orders", "Pesanan"),
+		Impressions:     getFloatFromDict(row, headers, dict, "impressions", "VV", "Tayangan video", "Shoppable video impressions", "Views", "Impressions", "Video Views"),
+		Likes:           getFloatFromDict(row, headers, dict, "likes", "Likes", "Suka", "Shoppable video likes"),
+		Comments:        getFloatFromDict(row, headers, dict, "comments", "Komentar", "Shoppable video comments", "Comments"),
+		CTR:             getFloatFromDict(row, headers, dict, "ctr", "Rasio klik tayang (Video)", "CTR", "Affiliate CTR", "Click-Through Rate"),
 
-		AffiliateItemsSold:  getFloat("Produk yang terjual melalui video", "Affiliate items sold", "Product Sold", "Produk terjual", "Items Sold"),
-		AverageOrderValue:   getFloat("AOV", "Shoppable video avg. order value", "Average Order Value"),
-		EstimatedCommission: getFloat("Perkiraan komisi", "Est. commission", "Commission", "Estimated Commission"),
-		GPM:                 getFloat("GPM (Rp)", "GPM Video", "Shoppable video GPM", "GPM"),
-		RefundedGMV:         getFloat("Pengembalian dana", "Affiliate refunded GMV", "Refund GMV"),
-		ItemsRefunded:       getFloat("Produk yang dikembalikan dananya", "Affiliate items refunded", "Product Refunded"),
+		AffiliateItemsSold:  getFloatFromDict(row, headers, dict, "items_sold", "Produk yang terjual melalui video", "Affiliate items sold", "Product Sold", "Produk terjual", "Items Sold"),
+		AverageOrderValue:   getFloatFromDict(row, headers, dict, "aov", "AOV", "Shoppable video avg. order value", "Average Order Value"),
+		EstimatedCommission: getFloatFromDict(row, headers, dict, "commission", "Perkiraan komisi", "Est. commission", "Commission", "Estimated Commission"),
+		GPM:                 getFloatFromDict(row, headers, dict, "gpm", "GPM (Rp)", "GPM Video", "Shoppable video GPM", "GPM"),
+		RefundedGMV:         getFloatFromDict(row, headers, dict, "refunded_gmv", "Pengembalian dana", "Affiliate refunded GMV", "Refund GMV"),
+		ItemsRefunded:       getFloatFromDict(row, headers, dict, "items_refunded", "Produk yang dikembalikan dananya", "Affiliate items refunded", "Product Refunded"),
 	}, nil
 }
 
@@ -1026,27 +1108,40 @@ func newPayload() importPayload {
 func headerIndex(headerRow []string) map[string]int {
 	headers := make(map[string]int)
 	for idx, col := range headerRow {
-		cleanCol := strings.ToLower(strings.TrimSpace(col))
+		cleanCol := normalizeHeader(col)
+		if cleanCol == "" {
+			continue
+		}
+
 		headers[cleanCol] = idx
 		headers[strings.TrimSpace(col)] = idx
 
-		if strings.Contains(cleanCol, "kode pesanan") {
+		// Pemetaan otomatis fleksibel
+		if strings.Contains(cleanCol, "kode pesanan") || strings.Contains(cleanCol, "nomor transaksi") || strings.Contains(cleanCol, "id pesanan") {
 			headers["id pesanan"] = idx
+			headers["order_id"] = idx
 		}
-		if strings.Contains(cleanCol, "kode produk") {
+		if strings.Contains(cleanCol, "kode produk") || strings.Contains(cleanCol, "id produk") {
 			headers["id produk"] = idx
+			headers["product_id"] = idx
 		}
-		if strings.Contains(cleanCol, "nama produk") {
+		// PERBAIKAN DI SINI UNTUK PRODUCT_NAME
+		if cleanCol == "produk" || strings.Contains(cleanCol, "nama produk") || strings.Contains(cleanCol, "item name") {
 			headers["produk"] = idx
+			headers["product_name"] = idx
 		}
-		if strings.Contains(cleanCol, "nilai pembelian") {
+		if strings.Contains(cleanCol, "nilai pembelian") || strings.Contains(cleanCol, "payment amount") || strings.Contains(cleanCol, "subtotal") {
 			headers["payment amount"] = idx
+			headers["payment_amount"] = idx
 		}
-		if strings.Contains(cleanCol, "jumlah") && !strings.Contains(cleanCol, "pengembalian") {
+		// PERBAIKAN DI SINI UNTUK QUANTITY
+		if cleanCol == "kuantitas" || cleanCol == "qty" || strings.Contains(cleanCol, "jumlah") {
 			headers["kuantitas"] = idx
+			headers["quantity"] = idx
 		}
-		if strings.Contains(cleanCol, "username affiliate") || strings.Contains(cleanCol, "nama affiliate") {
+		if strings.Contains(cleanCol, "username affiliate") || strings.Contains(cleanCol, "nama affiliate") || strings.Contains(cleanCol, "nama pengguna kreator") {
 			headers["nama pengguna kreator"] = idx
+			headers["creator_name"] = idx
 		}
 	}
 	return headers
@@ -1420,10 +1515,7 @@ func mapValues[T any](items map[string]T) []T {
 
 func (s *ImportService) LoadHeaderDirectory(ctx context.Context) map[string][]string {
 	var dicts []models.HeaderDirectory
-
-	if err := s.db.WithContext(ctx).Find(&dicts).Error; err != nil || len(dicts) == 0 {
-		return defaultHeaderDirectory()
-	}
+	s.db.WithContext(ctx).Find(&dicts)
 
 	headerMap := make(map[string][]string)
 	for _, d := range dicts {
@@ -1444,4 +1536,19 @@ func defaultHeaderDirectory() map[string][]string {
 		"order_id":     {"ID Pesanan", "Kode Pesanan"},
 		"creator_name": {"Nama Kreator", "Creator name", "Creator username", "Username", "Creator", "Nama pengguna kreator", "Author"},
 	}
+}
+
+func getValFromDict(row []string, headers map[string]int, dict map[string][]string, key string, defaultAliases ...string) string {
+	aliases, exists := dict[key]
+	if !exists || len(aliases) == 0 {
+		aliases = defaultAliases // Fallback aman ke settingan lama
+	}
+
+	return valueAny(row, headers, aliases...)
+}
+
+func getFloatFromDict(row []string, headers map[string]int, dict map[string][]string, key string, defaultAliases ...string) float64 {
+	raw := getValFromDict(row, headers, dict, key, defaultAliases...)
+	val, _ := parseNumber(raw)
+	return val
 }

@@ -92,6 +92,7 @@ func Migrate(db *gorm.DB) error {
 		&models.Setting{},
 		&models.AffiliateOrderSummary{},
 		&models.AffiliateVideoSummary{},
+		&models.HeaderDirectory{},
 	); err != nil {
 		return err
 	}

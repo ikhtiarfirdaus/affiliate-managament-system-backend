@@ -92,10 +92,10 @@ type Order struct {
 	ImportID                           uint       `gorm:"not null;index" json:"import_id"`
 	DateReport                         *time.Time `gorm:"type:date;index:idx_report_creator" json:"date_report,omitempty"`
 	Channel                            string     `gorm:"size:80;index" json:"channel"`
-	OrderID                            string     `gorm:"size:80;not null;index:idx_orders_order_id" json:"order_id"`
-	ProductID                          string     `gorm:"size:80;index" json:"product_id"`
+	OrderID                            string     `gorm:"size:80;not null;uniqueIndex:idx_order_item" json:"order_id"`
+	ProductID                          string     `gorm:"size:80;uniqueIndex:idx_order_item" json:"product_id"`
 	ProductName                        string     `gorm:"size:700" json:"product_name"`
-	SKUID                              string     `gorm:"size:80;index" json:"sku_id"`
+	SKUID                              string     `gorm:"size:80;uniqueIndex:idx_order_item" json:"sku_id"`
 	Price                              float64    `gorm:"type:decimal(18,2)" json:"price"`
 	PaymentAmount                      float64    `gorm:"type:decimal(18,2);index" json:"payment_amount"`
 	Currency                           string     `gorm:"size:10" json:"currency"`
@@ -155,14 +155,14 @@ type Live struct {
 type Video struct {
 	ID                  uint       `gorm:"primaryKey" json:"id"`
 	ImportID            uint       `gorm:"not null;index" json:"import_id"`
-	DateReport          *time.Time `gorm:"type:date;index" json:"date_report,omitempty"`
+	DateReport          *time.Time `gorm:"type:date;index:idx_creator_date" json:"date_report,omitempty"`
 	Channel             string     `gorm:"size:80;index" json:"channel"`
 	Source              string     `gorm:"size:120;index" json:"source"`
 	VideoName           string     `gorm:"type:text" json:"video_name"`
 	VideoLink           string     `gorm:"type:text" json:"video_link"`
-	VideoID             string     `gorm:"size:120;index" json:"video_id"`
+	VideoID             string     `gorm:"size:120;uniqueIndex" json:"video_id"`
 	VideoPostDate       *time.Time `gorm:"type:date;index" json:"video_post_date,omitempty"`
-	CreatorUsername     string     `gorm:"size:160;index" json:"creator_username"`
+	CreatorUsername     string     `gorm:"size:160;index:idx_creator_date" json:"creator_username"`
 	GMV                 float64    `gorm:"type:decimal(18,2)" json:"gmv"`
 	AffiliateItemsSold  float64    `gorm:"type:decimal(18,2)" json:"affiliate_items_sold"`
 	ShoppableVideoGMV   float64    `gorm:"type:decimal(18,2)" json:"shoppable_video_gmv"`
