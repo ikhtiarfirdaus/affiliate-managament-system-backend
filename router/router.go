@@ -19,16 +19,12 @@ func New(db *gorm.DB, cfg config.Config) *gin.Engine {
 	}
 
 	r := gin.New()
-	r.Use(gin.Logger(), gin.Recovery())
-	r.StaticFile("/openapi.yaml", "docs/openapi.yaml")
 	r.Use(cors.New(cors.Config{
-		// cfg.AllowedOrigins comes from ALLOWED_ORIGINS env (config.go),
-		// defaulting to http://localhost:5173,http://localhost:3000.
-		// Swagger editor is appended separately since it's a fixed dev tool
-		// origin, not something that belongs in ALLOWED_ORIGINS.
-		AllowOrigins:     append([]string{"https://editor.swagger.io"}, cfg.AllowedOrigins...),
+		AllowOrigins: []string{"https://affiliate-managament-system-fronten.vercel.app",
+			"http://localhost:5173",
+			"http://localhost:3000"},
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", "X-Requested-With"},
 		ExposeHeaders:    []string{"Content-Length"},
 		AllowCredentials: true,
 	}))
