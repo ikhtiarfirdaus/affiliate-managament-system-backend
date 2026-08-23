@@ -38,14 +38,15 @@ func New(db *gorm.DB, cfg config.Config) *gin.Engine {
 	importService := services.NewImportService(db)
 	dashboardService := services.NewDashboardService(db)
 	settingsService := services.NewSettingsService(db)
-	analyticsService := services.NewAnalyticsService(db) // <-- Tambahan baru
+	analyticsService := services.NewAnalyticsService(db)
 
 	// Inisialisasi Handlers
 	authHandler := handlers.NewAuthHandler(authService)
 	importHandler := handlers.NewImportHandler(importService, cfg)
 	dashboardHandler := handlers.NewDashboardHandler(dashboardService)
 	settingsHandler := handlers.NewSettingsHandler(settingsService)
-	analyticsHandler := handlers.NewAnalyticsHandler(analyticsService) // <-- Tambahan baru
+	analyticsHandler := handlers.NewAnalyticsHandler(analyticsService)
+	headerHandler := handlers.NewHeaderHandler(importService) // <-- Tambahan baru
 
 	r.GET("/healthz", func(c *gin.Context) {
 		sqlDB, err := db.DB()
@@ -91,6 +92,9 @@ func New(db *gorm.DB, cfg config.Config) *gin.Engine {
 	secured.GET("/settings/tiers", settingsHandler.ListTiers)
 	secured.PUT("/settings/tiers", middleware.RequireRoles("admin"), settingsHandler.ReplaceTiers)
 	secured.GET("/settings/import-config", importHandler.ImportConfig)
+
+	secured.GET("/headers", headerHandler.GetHeaders)
+	secured.PUT("/headers/setting", middleware.RequireRoles("admin"), headerHandler.UpdateHeaders)
 
 	return r
 }

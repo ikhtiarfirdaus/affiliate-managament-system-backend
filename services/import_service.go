@@ -51,6 +51,11 @@ type rowError struct {
 	rawKey  string
 }
 
+type HeaderDirectoryResponse struct {
+	TargetField string   `json:"target_field"`
+	Aliases     []string `json:"aliases"`
+}
+
 var videoIDPattern = regexp.MustCompile(`/video/([0-9]+)`)
 var summaryMutex sync.Mutex
 
@@ -207,7 +212,12 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 	if payload.failedRows > 0 {
 		importRecord.Status = models.ImportStatusPartial
 	}
-	if payload.successRows == 0 {
+	// [FIX STATUS]: "Failed" seharusnya cuma dipicu kalau BENERAN tidak ada baris
+	// yang berhasil diproses secara valid sama sekali. skippedRows dihitung sebagai
+	// hasil yang valid (mis. import video analys: GMV sama/lebih kecil dari data
+	// performance -> memang harus di-skip, bukan error), jadi successRows == 0 saja
+	// TIDAK cukup untuk nge-flag Failed selama ada baris yang di-skip secara valid.
+	if payload.totalRows > 0 && payload.successRows == 0 && payload.skippedRows == 0 {
 		importRecord.Status = models.ImportStatusFailed
 		importRecord.ErrorMessage = "tidak ada baris yang berhasil diimport"
 	}
@@ -433,8 +443,11 @@ func saveImportPayload(tx *gorm.DB, payload importPayload) error {
 	}
 
 	if len(payload.videos) > 0 {
-		// Insert masal untuk video yang benar-benar baru
-		if err := tx.CreateInBatches(&payload.videos, videoBatchSize).Error; err != nil {
+		// [PERBAIKAN UTAMA]: Tambahkan OnConflict Upsert berdasarkan video_id agar aman dari duplikat
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "video_id"}},
+			UpdateAll: true,
+		}).CreateInBatches(&payload.videos, videoBatchSize).Error; err != nil {
 			return fmt.Errorf("simpan video: %w", err)
 		}
 	}
@@ -661,9 +674,9 @@ func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]
 			}
 		}
 
-		if videoIDRaw == "" || strings.EqualFold(videoIDRaw, "nan") || len(videoIDRaw) > 50 {
+		if videoIDRaw == "" || strings.EqualFold(videoIDRaw, "nan") || videoIDRaw == "--" || len(videoIDRaw) > 50 {
 			payload.failedRows++
-			tempLogs = append(tempLogs, importLog(importID, sheet, rowNumber, models.LogLevelWarn, "Gagal membaca ID Video atau Tautan Kosong", ""))
+			tempLogs = append(tempLogs, importLog(importID, sheet, rowNumber, models.LogLevelWarn, "Gagal membaca ID Video atau Tautan Kosong/Invalid", ""))
 			continue
 		}
 
@@ -690,8 +703,6 @@ func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]
 	payload.logs = append(payload.logs, tempLogs...)
 
 	existingMap := make(map[string]models.Video)
-
-	// [FIX BUG NO 1]: Gunakan videoIDs di dalam klausa IN
 	if len(videoIDs) > 0 {
 		var existingVideos []models.Video
 		if err := db.Where("video_id IN ?", videoIDs).Find(&existingVideos).Error; err == nil {
@@ -701,81 +712,86 @@ func parseVideos(db *gorm.DB, sheet string, rows [][]string, headers map[string]
 		}
 	}
 
+	// requestedType == ImportTypeVideoA berarti ini file "video analyst" (backup):
+	// hanya boleh UPDATE GMV video yang sudah ada, tidak boleh insert video baru.
+	// requestedType == ImportTypeVideo (default/performance/utama): boleh insert video baru.
+	// requestedType == ImportTypeVideoA berarti ini file "video analyst" (backup):
+	isAnalystImport := requestedType == models.ImportTypeVideoA
+
+	payloadVideosMap := make(map[string]models.Video)
+
 	for _, item := range parsedList {
 		video := item.video
 		rowNumber := item.rowNumber
 
-		if existing, exists := existingMap[video.VideoID]; exists {
-			// [LOGIKA MERGE GREATEST]: Bandingkan setiap matrik, ambil angka yang paling tinggi
-			isUpdated := false
-			updateData := existing // Salin data lama sebagai base
+		existingDB, existsInDB := existingMap[video.VideoID]
+		inPayload, existsInPayload := payloadVideosMap[video.VideoID]
 
-			if video.GMV > updateData.GMV {
-				updateData.GMV = video.GMV
-				isUpdated = true
-			}
-			if video.AffiliateOrders > updateData.AffiliateOrders {
-				updateData.AffiliateOrders = video.AffiliateOrders
-				isUpdated = true
-			}
-			if video.Impressions > updateData.Impressions {
-				updateData.Impressions = video.Impressions
-				isUpdated = true
-			}
-			if video.Likes > updateData.Likes {
-				updateData.Likes = video.Likes
-				isUpdated = true
-			}
-			if video.Comments > updateData.Comments {
-				updateData.Comments = video.Comments
-				isUpdated = true
-			}
-			if video.AffiliateItemsSold > updateData.AffiliateItemsSold {
-				updateData.AffiliateItemsSold = video.AffiliateItemsSold
-				isUpdated = true
-			}
-			if video.EstimatedCommission > updateData.EstimatedCommission {
-				updateData.EstimatedCommission = video.EstimatedCommission
-				isUpdated = true
-			}
-			// Kalkulasi ulang CTR jika ada perubahan
-			if video.CTR > 0 && video.CTR > updateData.CTR {
-				updateData.CTR = video.CTR
-				isUpdated = true
+		if existsInDB || existsInPayload {
+			baseData := existingDB
+			if existsInPayload {
+				baseData = inPayload
 			}
 
-			if isUpdated {
-				db.Model(&existing).Where("video_id = ?", video.VideoID).Updates(updateData)
+			// [LOGIKA UTAMA]: cukup bandingkan GMV.
+			if video.GMV > baseData.GMV {
+				if existsInDB {
+					result := db.Model(&models.Video{}).
+						Where("video_id = ?", video.VideoID).
+						Update("gmv", video.GMV)
+					if result.Error != nil {
+						payload.failedRows++
+						payload.logs = append(payload.logs, importLog(
+							importID, sheet, rowNumber, models.LogLevelError,
+							fmt.Sprintf("Gagal update GMV video %s: %s", video.VideoID, result.Error.Error()),
+							video.VideoID,
+						))
+						continue
+					}
+				}
 
+				baseData.GMV = video.GMV
+				payloadVideosMap[video.VideoID] = baseData
+
+				// [1] UPDATE BERHASIL -> Masuk Success
 				payload.successRows++
 				payload.logs = append(payload.logs, importLog(
 					importID, sheet, rowNumber, models.LogLevelInfo,
-					fmt.Sprintf("Video ID %s di-update/merge dengan metrik tertinggi", video.VideoID),
+					fmt.Sprintf("Video ID %s: GMV diupdate jadi %.2f (data backup lebih tinggi)", video.VideoID, video.GMV),
 					video.VideoID,
 				))
-
-				// Update map di memori biar tidak ketimpa ulang oleh baris yg sama
-				existingMap[video.VideoID] = updateData
 			} else {
-				payload.skippedRows++
-				payload.logs = append(payload.logs, importLog(
-					importID, sheet, rowNumber, models.LogLevelWarn,
-					fmt.Sprintf("Video ID %s di-skip: Metrik di database sudah lebih besar/sama", video.VideoID),
-					video.VideoID,
-				))
+				// [2] DI-SKIP KARENA GMV KECIL/SAMA -> Tetap Masuk Success sesuai request
+				if isAnalystImport {
+					payload.successRows++
+					payload.logs = append(payload.logs, importLog(
+						importID, sheet, rowNumber, models.LogLevelInfo,
+						fmt.Sprintf("Video ID %s: Di-skip (GMV %.2f <= GMV master)", video.VideoID, video.GMV),
+						video.VideoID,
+					))
+				} else {
+					payload.skippedRows++
+				}
 			}
 			continue
 		}
 
-		// Jika data benar-benar baru, masuk payload.videos untuk di-insert masal nanti
-		payload.successRows++
-		payload.videos = append(payload.videos, video)
-		if video.CreatorUsername != "" {
-			if payload.affiliates == nil {
-				payload.affiliates = make(map[string]models.Affiliate)
-			}
-			payload.affiliates[video.CreatorUsername] = models.Affiliate{Username: video.CreatorUsername}
+		// Video belum ada di database (belum masuk dari file Performance utama).
+		if isAnalystImport {
+			// [3] DI-SKIP KARENA VIDEO BELUM ADA -> Tetap Masuk Success sesuai request
+			payload.successRows++
+			payload.logs = append(payload.logs, importLog(
+				importID, sheet, rowNumber, models.LogLevelInfo,
+				fmt.Sprintf("Video ID %s: Di-skip (Video tidak ditemukan di data master utama)", video.VideoID),
+				video.VideoID,
+			))
+			continue
 		}
+
+		// File Performance (utama): video baru -> insert.
+		payload.videos = append(payload.videos, video)
+		payloadVideosMap[video.VideoID] = video
+		payload.successRows++
 	}
 
 	return payload
@@ -947,7 +963,7 @@ func mapLiveRow(row []string, headers map[string]int, importID uint) (models.Liv
 
 func mapVideoRow(row []string, headers map[string]int, importID uint, requestedType string, dict map[string][]string) (models.Video, *rowError) {
 
-	// SEKARANG KITA BISA PANGGIL KEY DINAMIS DARI DATABASE!
+	// Panggil key dinamis dari Database (Header Dictionary)
 	username := getValFromDict(row, headers, dict, "creator_name", "Nama Kreator", "Creator name", "Creator username", "Username", "Creator", "Nama pengguna kreator", "Author")
 	videoID := getValFromDict(row, headers, dict, "video_id", "ID Video", "Video ID", "Video Id", "ID Konten", "Content ID", "Item ID")
 
@@ -967,10 +983,14 @@ func mapVideoRow(row []string, headers map[string]int, importID uint, requestedT
 		return models.Video{}, &rowError{message: "Video link atau Video ID kosong", rawKey: rawKey}
 	}
 
-	postDateStr := getValFromDict(row, headers, dict, "date_report", "Waktu", "Post date", "Date Report", "Upload Date", "Video post date", "Tanggal Posting", "Create Time")
+	// 1. Ambil string tanggal menggunakan prioritas kamus (mencakup "Video post date" dan "Waktu")
+	postDateStr := getValFromDict(row, headers, dict, "date_report", "Video post date", "Waktu", "Post date", "Date Report", "Upload Date", "Tanggal Posting", "Create Time")
+
+	// 2. Parse string tanggal ke *time.Time
 	dateReportPtr, err := parseFlexibleDate(postDateStr, false)
+	// [PERBAIKAN TANGGAL]: Hanya tolak jika tanggal kosong/error atau tahunnya 1970 (data rusak)
 	if err != nil || dateReportPtr == nil {
-		return models.Video{}, &rowError{message: fmt.Sprintf("Date Report tidak valid: %v", err), rawKey: videoID}
+		return models.Video{}, &rowError{message: fmt.Sprintf("Date Report tidak valid/kosong: '%s'", postDateStr), rawKey: videoID}
 	}
 
 	channelVal := getValFromDict(row, headers, dict, "channel", "Channel")
@@ -988,13 +1008,13 @@ func mapVideoRow(row []string, headers map[string]int, importID uint, requestedT
 
 	return models.Video{
 		ImportID:        importID,
-		DateReport:      dateReportPtr,
+		DateReport:      dateReportPtr, // Tanggal utama
 		Channel:         channelVal,
 		Source:          source,
 		VideoName:       getValFromDict(row, headers, dict, "video_title", "Informasi Video", "Video title", "Video name", "Video", "Nama Video", "Judul Video", "Title"),
 		VideoLink:       link,
 		VideoID:         videoID,
-		VideoPostDate:   optionalDateAny(row, headers, false, getValFromDict(row, headers, dict, "date_report", "Waktu", "Post date", "Video post date", "Upload Date", "Tanggal Posting", "Create Time")),
+		VideoPostDate:   dateReportPtr, // <--- PERBAIKAN: Gunakan pointer tanggal yang sudah sukses diparse di atas!
 		CreatorUsername: username,
 
 		GMV:             getFloatFromDict(row, headers, dict, "gmv", "GMV dari video (Rp)", "GMV dari video afiliasi", "GMV", "GMV Video", "Shoppable Video GMV", "Revenue"),
@@ -1551,4 +1571,52 @@ func getFloatFromDict(row []string, headers map[string]int, dict map[string][]st
 	raw := getValFromDict(row, headers, dict, key, defaultAliases...)
 	val, _ := parseNumber(raw)
 	return val
+}
+
+func (s *ImportService) GetAllHeaderDirectories(ctx context.Context) ([]HeaderDirectoryResponse, error) {
+	var dicts []models.HeaderDirectory
+	if err := s.db.WithContext(ctx).Find(&dicts).Error; err != nil {
+		return nil, err
+	}
+
+	var results []HeaderDirectoryResponse
+	for _, d := range dicts {
+		rawAliases := strings.Split(d.Aliases, ",")
+		var cleaned []string
+		for _, a := range rawAliases {
+			if trimed := strings.TrimSpace(a); trimed != "" {
+				cleaned = append(cleaned, trimed)
+			}
+		}
+		results = append(results, HeaderDirectoryResponse{
+			TargetField: d.TargetField,
+			Aliases:     cleaned,
+		})
+	}
+	return results, nil
+}
+
+func (s *ImportService) UpdateHeaderDirectory(ctx context.Context, targetField string, newAliases []string) error {
+	// 1. Validasi wajib agar tidak sembarang insert data kosong
+	if strings.TrimSpace(targetField) == "" {
+		return errors.New("target_field tidak boleh kosong")
+	}
+
+	joinedAliases := strings.Join(newAliases, ",")
+
+	var headerDir models.HeaderDirectory
+	err := s.db.WithContext(ctx).Where("target_field = ?", targetField).First(&headerDir).Error
+
+	if err != nil {
+		// Jika benar-benar ingin fitur auto-create jika field baru:
+		headerDir = models.HeaderDirectory{
+			TargetField: targetField,
+			Aliases:     joinedAliases,
+		}
+		return s.db.WithContext(ctx).Create(&headerDir).Error
+	}
+
+	// Jika sudah ada, update datanya
+	headerDir.Aliases = joinedAliases
+	return s.db.WithContext(ctx).Save(&headerDir).Error
 }
