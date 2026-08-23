@@ -48,7 +48,7 @@ func Load() Config {
 		SeedAdminEmail: getEnv("SEED_ADMIN_EMAIL", "adminbroodis@gmail.com"),
 		SeedAdminPass:  getEnv("SEED_ADMIN_PASSWORD", "Yar2515!"),
 		UploadMaxMB:    int64(getInt("UPLOAD_MAX_MB", 50)),
-		AllowedOrigins: splitCSV(getEnv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000,https://refinish-outwit-squint.ngrok-free.dev")),
+		AllowedOrigins: splitCSV(getEnv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000,https://refinish-outwit-squint.ngrok-free.dev,https://affiliate-managament-system-fronten.vercel.app")),
 	}
 }
 
