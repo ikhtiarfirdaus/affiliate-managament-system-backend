@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1579,15 +1580,19 @@ func (s *ImportService) GetAllHeaderDirectories(ctx context.Context) ([]HeaderDi
 		return nil, err
 	}
 
-	var results []HeaderDirectoryResponse
+	// Gunakan make agar jika dicts kosong, hasilnya slice kosong [] bukan nil/null
+	results := make([]HeaderDirectoryResponse, 0)
+
 	for _, d := range dicts {
-		rawAliases := strings.Split(d.Aliases, ",")
 		var cleaned []string
-		for _, a := range rawAliases {
-			if trimed := strings.TrimSpace(a); trimed != "" {
-				cleaned = append(cleaned, trimed)
-			}
+		// Karena di DB formatnya JSON array (misal: ["ID Video", "Video Id"]), unmarshal langsung!
+		if d.Aliases != "" {
+			_ = json.Unmarshal([]byte(d.Aliases), &cleaned)
 		}
+		if cleaned == nil {
+			cleaned = []string{}
+		}
+
 		results = append(results, HeaderDirectoryResponse{
 			TargetField: d.TargetField,
 			Aliases:     cleaned,
