@@ -101,10 +101,6 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 	dict := s.LoadHeaderDirectory(ctx)
 
 	// [FIX BUG TRANSAKSI]: Buka transaksi SEBELUM parsing dimulai, bukan sesudahnya.
-	// parseWorkbook -> parseVideos butuh melakukan UPDATE langsung ke video yang
-	// sudah ada (merge metrik tertinggi). Kalau itu jalan di luar transaksi (pakai
-	// s.db langsung), lalu tahap simpan orders/lives gagal & di-rollback, video yang
-	// sudah ke-update duluan TIDAK ikut rollback -> data jadi tidak konsisten.
 	tx := s.db.WithContext(ctx).Begin()
 	if tx.Error != nil {
 		s.failImport(ctx, importRecord, tx.Error)
@@ -123,6 +119,11 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 			return
 		}
 
+		// [FIX BOM]: Hapus karakter ghaib (Byte Order Mark) dari Excel/TikTok di kolom pertama
+		if len(headerRow) > 0 {
+			headerRow[0] = strings.TrimPrefix(headerRow[0], "\xef\xbb\xbf")
+		}
+
 		headers := headerIndex(headerRow)
 		sheetType := classifySheet("orders", headers, importType)
 
@@ -133,7 +134,6 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 		}
 
 		// 2. Siapkan keranjang (batch). Kita taruh headerRow di index 0
-		// karena fungsi parseOrders lu nge-skip index 0 (mulai loop dari i := 1)
 		batch := [][]string{headerRow}
 		const chunkSize = 1000 // Proses per 1000 baris biar RAM selalu aman
 
@@ -213,11 +213,7 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 	if payload.failedRows > 0 {
 		importRecord.Status = models.ImportStatusPartial
 	}
-	// [FIX STATUS]: "Failed" seharusnya cuma dipicu kalau BENERAN tidak ada baris
-	// yang berhasil diproses secara valid sama sekali. skippedRows dihitung sebagai
-	// hasil yang valid (mis. import video analys: GMV sama/lebih kecil dari data
-	// performance -> memang harus di-skip, bukan error), jadi successRows == 0 saja
-	// TIDAK cukup untuk nge-flag Failed selama ada baris yang di-skip secara valid.
+	
 	if payload.totalRows > 0 && payload.successRows == 0 && payload.skippedRows == 0 {
 		importRecord.Status = models.ImportStatusFailed
 		importRecord.ErrorMessage = "tidak ada baris yang berhasil diimport"
@@ -225,7 +221,6 @@ func (s *ImportService) processImportWorker(ctx context.Context, importRecord mo
 
 	_ = s.db.WithContext(ctx).Save(&importRecord).Error
 }
-
 // --- FUNGSI BARU: Generate Rekap Harian Affiliate ---
 func (s *ImportService) GenerateAffiliateSummaries(ctx context.Context) error {
 
@@ -1540,7 +1535,16 @@ func (s *ImportService) LoadHeaderDirectory(ctx context.Context) map[string][]st
 
 	headerMap := make(map[string][]string)
 	for _, d := range dicts {
-		aliases := strings.Split(d.Aliases, ",")
+		var aliases []string
+		
+		
+		if strings.HasPrefix(strings.TrimSpace(d.Aliases), "[") {
+			_ = json.Unmarshal([]byte(d.Aliases), &aliases)
+		} else {
+			
+			aliases = strings.Split(d.Aliases, ",")
+		}
+
 		for i, alias := range aliases {
 			aliases[i] = strings.TrimSpace(alias)
 		}
@@ -1548,7 +1552,6 @@ func (s *ImportService) LoadHeaderDirectory(ctx context.Context) map[string][]st
 	}
 	return headerMap
 }
-
 func defaultHeaderDirectory() map[string][]string {
 	return map[string][]string{
 		"video_id":     {"ID Video", "Video ID", "Video Id", "ID Konten", "Content ID", "Item ID", "Video link"},
