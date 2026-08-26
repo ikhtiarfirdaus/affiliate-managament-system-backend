@@ -1602,26 +1602,31 @@ func (s *ImportService) GetAllHeaderDirectories(ctx context.Context) ([]HeaderDi
 }
 
 func (s *ImportService) UpdateHeaderDirectory(ctx context.Context, targetField string, newAliases []string) error {
-	// 1. Validasi wajib agar tidak sembarang insert data kosong
-	if strings.TrimSpace(targetField) == "" {
-		return errors.New("target_field tidak boleh kosong")
-	}
+   
+    if strings.TrimSpace(targetField) == "" {
+        return errors.New("target_field tidak boleh kosong")
+    }
 
-	joinedAliases := strings.Join(newAliases, ",")
+   
+    bytesJSON, err := json.Marshal(newAliases)
+    if err != nil {
+        return err 
+    }
+    jsonAliases := string(bytesJSON)
 
-	var headerDir models.HeaderDirectory
-	err := s.db.WithContext(ctx).Where("target_field = ?", targetField).First(&headerDir).Error
+    var headerDir models.HeaderDirectory
+    err = s.db.WithContext(ctx).Where("target_field = ?", targetField).First(&headerDir).Error
 
-	if err != nil {
-		// Jika benar-benar ingin fitur auto-create jika field baru:
-		headerDir = models.HeaderDirectory{
-			TargetField: targetField,
-			Aliases:     joinedAliases,
-		}
-		return s.db.WithContext(ctx).Create(&headerDir).Error
-	}
+    if err != nil {
+       
+        headerDir = models.HeaderDirectory{
+            TargetField: targetField,
+            Aliases:     jsonAliases, 
+        }
+        return s.db.WithContext(ctx).Create(&headerDir).Error
+    }
 
-	// Jika sudah ada, update datanya
-	headerDir.Aliases = joinedAliases
-	return s.db.WithContext(ctx).Save(&headerDir).Error
+   
+    headerDir.Aliases = jsonAliases
+    return s.db.WithContext(ctx).Save(&headerDir).Error
 }
